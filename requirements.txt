@@ -1,4 +1,5 @@
 streamlit
 google-genai
 pypdf
+edge-tts
 gTTS
