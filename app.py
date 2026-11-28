@@ -1,8 +1,11 @@
+import asyncio
+import concurrent.futures
 import io
 import json
 import re
 import streamlit as st
 from pypdf import PdfReader, PdfWriter
+import edge_tts
 from gtts import gTTS
 from google import genai
 from google.genai import types
@@ -42,7 +45,7 @@ with st.sidebar:
         "Choose Learning Language",
         [
             "Hinglish (Simple Hindi + English Technical Terms)",
-            "Pure Hindi (सरल हिन्दी)",
+            "Pure Hindi",
             "Simple English (Exam-Focused)"
         ]
     )
@@ -52,8 +55,8 @@ with st.sidebar:
     st.markdown(
         "- Multimodal Vision OCR (Reads Scanned Notes, Handwriting & Diagrams)\n"
         "- Lecture-wise Page Slicer for 100+ Page PDFs\n"
-        "- Grounded RAG Doubt Solver\n"
-        "- Adaptive Exam Quiz & MP3 Audio Notes"
+        "- Natural Indian Neural Voice Audio Notes\n"
+        "- Grounded RAG Doubt Solver & Adaptive Quiz"
     )
 
 # --- HELPER FUNCTIONS ---
@@ -65,7 +68,6 @@ def get_client():
 
 def call_ai(contents) -> str:
     client = get_client()
-    # Uses fast free-tier multimodal models with automatic fallback
     last_error = None
     for model_name in ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash"]:
         try:
@@ -85,7 +87,6 @@ def extract_text_pypdf(pdf_bytes: bytes, start_page: int, end_page: int):
     meaningful_chars = 0
     for idx in range(start_page - 1, end_page):
         raw = reader.pages[idx].extract_text() or ""
-        # Strip common watermarks when checking if page is actually scanned/image-only
         cleaned_check = re.sub(r"gateway\s*classes|gw", "", raw, flags=re.IGNORECASE)
         cleaned_check = re.sub(r"\s+", "", cleaned_check)
         meaningful_chars += len(cleaned_check)
@@ -119,18 +120,45 @@ def extract_with_vision(pdf_bytes: bytes, start_page: int, end_page: int) -> str
     pdf_part = types.Part.from_bytes(data=sub_pdf, mime_type="application/pdf")
     return call_ai([pdf_part, ocr_prompt])
 
-def make_audio(text: str, lang_choice: str) -> bytes:
+async def _edge_tts_bytes(text: str, voice: str, rate: str) -> bytes:
+    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+    audio_data = b""
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            audio_data += chunk["data"]
+    return audio_data
+
+def make_audio(text: str, voice_gender: str, speed_rate: str, lang_choice: str):
     clean_text = re.sub(r"[#*_`>\[\]\(\)]", " ", text)
-    clean_text = re.sub(r"\s+", " ", clean_text).strip()
-    clean_text = clean_text[:1200]
-    tts_lang = "hi" if ("Hindi" in lang_choice or "Hinglish" in lang_choice) else "en"
+    clean_text = re.sub(r"\s+", " ", clean_text).strip()[:1800]
+
+    is_english = "Simple English" in lang_choice
+    if is_english:
+        voice = "en-IN-PrabhatNeural" if voice_gender == "Male" else "en-IN-NeerjaNeural"
+    else:
+        voice = "hi-IN-MadhurNeural" if voice_gender == "Male" else "hi-IN-SwaraNeural"
+
+    # Primary: Natural Indian Neural Voice (edge-tts)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            audio_bytes = pool.submit(
+                asyncio.run,
+                _edge_tts_bytes(clean_text, voice, speed_rate)
+            ).result(timeout=30)
+        if audio_bytes:
+            return audio_bytes, f"Neural Voice ({voice})"
+    except Exception:
+        pass
+
+    # Fallback: gTTS so demo never crashes
+    tts_lang = "en" if is_english else "hi"
     audio_fp = io.BytesIO()
     tts = gTTS(text=clean_text, lang=tts_lang, tld="co.in", slow=False)
     tts.write_to_fp(audio_fp)
-    return audio_fp.getvalue()
+    return audio_fp.getvalue(), "Standard Fallback Voice"
 
 def clear_generated_outputs():
-    for key in ["notes_output", "audio_script", "audio_bytes", "quiz_data", "quiz_submitted"]:
+    for key in ["notes_output", "audio_script", "audio_bytes", "audio_engine", "quiz_data", "quiz_submitted"]:
         st.session_state.pop(key, None)
 
 # --- MAIN HEADER ---
@@ -189,7 +217,6 @@ if uploaded_pdf is not None:
         with st.spinner(f"Analyzing pages {start_page}–{end_page}..."):
             text_out, meaningful_chars = extract_text_pypdf(pdf_bytes, start_page, end_page)
 
-            # Auto-switch to Multimodal Vision OCR if PDF is scanned / image slides
             if force_vision or meaningful_chars < (num_selected * 120):
                 st.toast("Image/Scanned slides detected — switching to AI Vision OCR!", icon="👁️")
                 extracted = extract_with_vision(pdf_bytes, start_page, end_page)
@@ -258,23 +285,63 @@ with tab1:
 # TAB 2: AUDIO REVISION NOTES
 with tab2:
     st.markdown("### Low-Bandwidth Audio Revision Note")
-    st.caption("Listen while commuting or revising before exams—works smoothly on mobile data.")
+    st.caption("Natural Indian Neural Voice—listen while commuting or revising right before exams.")
+
+    ac1, ac2 = st.columns(2)
+    with ac1:
+        voice_gender = st.selectbox(
+            "Select Tutor Voice",
+            ["Male", "Female"],
+            index=0,
+            help="Indian Neural voices (Madhur / Swara for Hindi-Hinglish, Prabhat / Neerja for English)"
+        )
+    with ac2:
+        speed_label = st.selectbox(
+            "Speaking Speed",
+            ["Normal (1.0x)", "Crisp & Natural (1.15x)", "Fast Revision (1.25x)"],
+            index=1
+        )
+
+    speed_map = {
+        "Normal (1.0x)": "+0%",
+        "Crisp & Natural (1.15x)": "+15%",
+        "Fast Revision (1.25x)": "+25%"
+    }
+
     if st.button("Generate Audio Script & MP3", type="primary", use_container_width=True):
+        if "Simple English" in language:
+            script_style = "Write in clear, natural, energetic Indian English."
+        else:
+            script_style = (
+                "Write in natural spoken Hinglish/Hindi like a friendly Indian college senior or teacher. "
+                "CRITICAL FOR NATURAL PRONUNCIATION: Write all Hindi words in Devanagari script, "
+                "and keep technical engineering terms (like Semiconductor, PN Junction, Band Gap, Voltage) in English letters. "
+                "Do NOT write Hindi words in Roman/English spelling."
+            )
+
         script_prompt = f"""
-        You are an encouraging Indian tutor recording a 45-second voice note for a student revising right before an exam.
-        Based ONLY on the material below, write a short, conversational spoken revision script (around 130-170 words) in {language}.
-        Avoid bullet symbols, equations with slashes, or markdown—write how a teacher actually speaks aloud (for example, write 'V equals I into R' instead of 'V = I*R').
+        You are an energetic, friendly Indian tutor recording a 45-second voice revision note for a student right before an exam.
+        Based ONLY on the study material below, write a smooth, conversational spoken script (around 130-170 words).
+        {script_style}
+        Avoid bullet points, symbols, slashes, or markdown. Write formulas the way a teacher speaks them aloud (e.g., 'V equals I into R').
 
         Study Material:
         {trimmed_context}
         """
-        with st.spinner("Writing spoken revision script and generating audio..."):
+        with st.spinner("Generating natural Indian teacher audio..."):
             script = call_ai(script_prompt)
-            audio_bytes = make_audio(script, language)
+            audio_bytes, engine_used = make_audio(
+                script,
+                voice_gender=voice_gender,
+                speed_rate=speed_map[speed_label],
+                lang_choice=language
+            )
             st.session_state["audio_script"] = script
             st.session_state["audio_bytes"] = audio_bytes
+            st.session_state["audio_engine"] = engine_used
 
     if "audio_bytes" in st.session_state:
+        st.caption(f"🔊 Voice Engine: {st.session_state.get('audio_engine', '')}")
         st.audio(st.session_state["audio_bytes"], format="audio/mp3")
         st.download_button(
             label="⬇️ Download MP3 for Offline Revision",
