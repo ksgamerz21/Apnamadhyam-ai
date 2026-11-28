@@ -2,9 +2,10 @@ import io
 import json
 import re
 import streamlit as st
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 from gtts import gTTS
 from google import genai
+from google.genai import types
 
 # --- PAGE SETUP ---
 st.set_page_config(
@@ -29,7 +30,6 @@ with st.sidebar:
     st.caption("AI Vernacular Study & Exam Companion | Innovate UP 2026")
     st.divider()
 
-    # Read API key safely from Streamlit Secrets, or allow manual entry
     api_key = st.secrets.get("GEMINI_API_KEY", "")
     if not api_key:
         api_key = st.text_input(
@@ -48,8 +48,13 @@ with st.sidebar:
     )
 
     st.divider()
-    st.markdown("**Tech Stack (MVP):**")
-    st.markdown("- Grounded RAG PDF Pipeline\n- Adaptive Exam Quiz Engine\n- Vernacular Audio Revision Notes")
+    st.markdown("**Upgraded Capabilities:**")
+    st.markdown(
+        "- Multimodal Vision OCR (Reads Scanned Notes, Handwriting & Diagrams)\n"
+        "- Lecture-wise Page Slicer for 100+ Page PDFs\n"
+        "- Grounded RAG Doubt Solver\n"
+        "- Adaptive Exam Quiz & MP3 Audio Notes"
+    )
 
 # --- HELPER FUNCTIONS ---
 def get_client():
@@ -58,34 +63,65 @@ def get_client():
         st.stop()
     return genai.Client(api_key=api_key)
 
-def call_ai(prompt: str) -> str:
+def call_ai(contents) -> str:
     client = get_client()
-    # Try Gemini 3.8 Flash first, fallback to Gemini 3.5 Flash-Lite
-    for model_name in ["gemini-3.8-flash", "gemini-3.5-flash-lite"]:
+    # Uses fast free-tier multimodal models with automatic fallback
+    last_error = None
+    for model_name in ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash"]:
         try:
             response = client.models.generate_content(
                 model=model_name,
-                contents=prompt,
+                contents=contents,
             )
-            return response.text
+            if response.text:
+                return response.text
         except Exception as e:
             last_error = e
     raise RuntimeError(f"AI request failed: {last_error}")
 
-def extract_pdf_text(uploaded_file) -> str:
-    reader = PdfReader(uploaded_file)
+def extract_text_pypdf(pdf_bytes: bytes, start_page: int, end_page: int):
+    reader = PdfReader(io.BytesIO(pdf_bytes))
     pages_text = []
-    for i, page in enumerate(reader.pages[:15]):  # Limit to first 15 pages for speed
-        text = page.extract_text()
-        if text:
-            pages_text.append(f"--- Page {i+1} ---\n{text}")
-    return "\n\n".join(pages_text)
+    meaningful_chars = 0
+    for idx in range(start_page - 1, end_page):
+        raw = reader.pages[idx].extract_text() or ""
+        # Strip common watermarks when checking if page is actually scanned/image-only
+        cleaned_check = re.sub(r"gateway\s*classes|gw", "", raw, flags=re.IGNORECASE)
+        cleaned_check = re.sub(r"\s+", "", cleaned_check)
+        meaningful_chars += len(cleaned_check)
+        if raw.strip():
+            pages_text.append(f"--- Page {idx + 1} ---\n{raw.strip()}")
+    return "\n\n".join(pages_text), meaningful_chars
+
+def slice_pdf_bytes(pdf_bytes: bytes, start_page: int, end_page: int) -> bytes:
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    writer = PdfWriter()
+    for idx in range(start_page - 1, end_page):
+        writer.add_page(reader.pages[idx])
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+def extract_with_vision(pdf_bytes: bytes, start_page: int, end_page: int) -> str:
+    sub_pdf = slice_pdf_bytes(pdf_bytes, start_page, end_page)
+    if len(sub_pdf) > 18 * 1024 * 1024:
+        st.error("Selected pages are too large (>18 MB). Please select fewer pages (e.g., 5–8 pages at a time).")
+        st.stop()
+
+    ocr_prompt = (
+        f"You are reading study notes from Pages {start_page} to {end_page} of an uploaded PDF. "
+        "Carefully transcribe ALL educational content: headings, bullet points, definitions, "
+        "formulas, equations, tables, and solved numericals. Also briefly describe any circuit diagrams, "
+        "graphs, or labeled figures so a student can understand them from text. "
+        "Ignore watermarks, coaching logos (like 'Gateway Classes'), and promotional end slides. "
+        "Organize clearly by page number."
+    )
+    pdf_part = types.Part.from_bytes(data=sub_pdf, mime_type="application/pdf")
+    return call_ai([pdf_part, ocr_prompt])
 
 def make_audio(text: str, lang_choice: str) -> bytes:
-    # Remove markdown formatting so TTS reads cleanly
     clean_text = re.sub(r"[#*_`>\[\]\(\)]", " ", text)
     clean_text = re.sub(r"\s+", " ", clean_text).strip()
-    # Keep audio crisp and fast (~1200 chars)
     clean_text = clean_text[:1200]
     tts_lang = "hi" if ("Hindi" in lang_choice or "Hinglish" in lang_choice) else "en"
     audio_fp = io.BytesIO()
@@ -93,24 +129,88 @@ def make_audio(text: str, lang_choice: str) -> bytes:
     tts.write_to_fp(audio_fp)
     return audio_fp.getvalue()
 
+def clear_generated_outputs():
+    for key in ["notes_output", "audio_script", "audio_bytes", "quiz_data", "quiz_submitted"]:
+        st.session_state.pop(key, None)
+
 # --- MAIN HEADER ---
 st.title("🎓 ApnaMadhyam AI")
-st.subheader("Convert complex engineering & school PDFs into Vernacular Notes, Audio Revision & Adaptive Quizzes")
+st.subheader("Convert complex, scanned & handwritten PDFs into Vernacular Notes, Audio Revision & Adaptive Quizzes")
 
 # --- DOCUMENT INPUT ---
 col1, col2 = st.columns([2, 1])
 with col1:
-    uploaded_pdf = st.file_uploader("Upload Textbook Chapter, Class Notes, or Syllabus PDF", type=["pdf"])
+    uploaded_pdf = st.file_uploader(
+        "Upload Textbook Chapter, Handwritten Notes, or Coaching Slides (PDF)",
+        type=["pdf"]
+    )
 with col2:
     st.write("")
     st.write("")
-    use_sample = st.checkbox("Use Built-in AKTU Sample Notes (Demo Mode)", value=(uploaded_pdf is None))
+    use_sample = st.checkbox(
+        "Use Built-in AKTU Sample Notes (Demo Mode)",
+        value=(uploaded_pdf is None)
+    )
 
 context_text = ""
+
 if uploaded_pdf is not None:
-    with st.spinner("Reading your PDF..."):
-        context_text = extract_pdf_text(uploaded_pdf)
-    st.success(f"Loaded PDF successfully ({len(context_text)} characters extracted).")
+    pdf_bytes = uploaded_pdf.getvalue()
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    total_pages = len(reader.pages)
+
+    st.info(f"📄 **{uploaded_pdf.name}** detected — **{total_pages} total pages**. Select a lecture/topic range (up to 15 pages at once) to study.")
+
+    c1, c2, c3 = st.columns([1, 1, 2])
+    with c1:
+        start_page = st.number_input("Start Page", min_value=1, max_value=total_pages, value=1, step=1)
+    with c2:
+        end_page = st.number_input("End Page", min_value=1, max_value=total_pages, value=min(10, total_pages), step=1)
+    with c3:
+        st.write("")
+        force_vision = st.checkbox(
+            "Force AI Vision Mode (Best for diagrams, circuits & handwriting)",
+            value=False
+        )
+
+    valid_range = True
+    if end_page < start_page:
+        st.warning("End Page must be greater than or equal to Start Page.")
+        valid_range = False
+    elif (end_page - start_page + 1) > 15:
+        st.warning("Please select up to 15 pages at a time (about 1 lecture) for fast and accurate reading.")
+        valid_range = False
+
+    selection_id = f"{uploaded_pdf.name}_{len(pdf_bytes)}_{start_page}_{end_page}_{force_vision}"
+
+    if valid_range and st.button(f"📖 Read Pages {start_page} to {end_page}", type="primary"):
+        clear_generated_outputs()
+        num_selected = end_page - start_page + 1
+        with st.spinner(f"Analyzing pages {start_page}–{end_page}..."):
+            text_out, meaningful_chars = extract_text_pypdf(pdf_bytes, start_page, end_page)
+
+            # Auto-switch to Multimodal Vision OCR if PDF is scanned / image slides
+            if force_vision or meaningful_chars < (num_selected * 120):
+                st.toast("Image/Scanned slides detected — switching to AI Vision OCR!", icon="👁️")
+                extracted = extract_with_vision(pdf_bytes, start_page, end_page)
+                mode_used = "Multimodal AI Vision OCR (Scanned/Image Slides)"
+            else:
+                extracted = text_out
+                mode_used = "Fast Text Extraction"
+
+            st.session_state["loaded_id"] = selection_id
+            st.session_state["loaded_context"] = extracted
+            st.session_state["loaded_meta"] = f"{uploaded_pdf.name} | Pages {start_page}–{end_page} | {mode_used}"
+
+    if st.session_state.get("loaded_context") and st.session_state.get("loaded_id", "").startswith(uploaded_pdf.name):
+        context_text = st.session_state["loaded_context"]
+        st.success(f"✅ Ready: {st.session_state['loaded_meta']} ({len(context_text):,} characters read)")
+        with st.expander("Preview Extracted Study Content"):
+            st.text(context_text[:4000] + ("\n\n...[truncated preview]" if len(context_text) > 4000 else ""))
+    else:
+        st.info("👆 Click **Read Pages** above to extract your selected lecture pages.")
+        st.stop()
+
 elif use_sample:
     context_text = SAMPLE_NOTES
     with st.expander("Preview Built-in Sample Notes (Hooke's Law & Stress-Strain)"):
@@ -120,8 +220,7 @@ if not context_text.strip():
     st.info("Upload a PDF above or check 'Use Built-in AKTU Sample Notes' to start.")
     st.stop()
 
-# Keep context within safe fast token bounds for demo
-trimmed_context = context_text[:15000]
+trimmed_context = context_text[:30000]
 
 # --- FEATURE TABS ---
 tab1, tab2, tab3, tab4 = st.tabs([
@@ -138,15 +237,15 @@ with tab1:
         prompt = f"""
         You are ApnaMadhyam AI, a friendly tutor for engineering and school students in Tier-2 and Tier-3 towns in India.
         Strictly use ONLY the study material provided below. Do not add unrelated facts.
-        
+
         Target Language: {language}
-        Important Rule: Always keep key scientific/engineering terms and formulas in English (e.g., Stress, Strain, Young's Modulus, Hooke's Law) so students can write accurate university exam answers, while explaining concepts clearly in the target language.
-        
+        Important Rule: Always keep key scientific/engineering terms, definitions, and formulas in English so students can write accurate university exam answers, while explaining concepts clearly in the target language.
+
         Format your response with:
-        1. **Easy Concept Breakdown** (with a relatable everyday Indian example)
-        2. **Important Formulas & Keywords**
+        1. **Easy Concept Breakdown** (with relatable everyday Indian examples)
+        2. **Important Formulas, Values & Keywords**
         3. **5-Mark Exam Answer Points** (crisp bullet points ready to write in exams)
-        
+
         Study Material:
         {trimmed_context}
         """
@@ -163,9 +262,9 @@ with tab2:
     if st.button("Generate Audio Script & MP3", type="primary", use_container_width=True):
         script_prompt = f"""
         You are an encouraging Indian tutor recording a 45-second voice note for a student revising right before an exam.
-        Based ONLY on the material below, write a short, conversational spoken revision script (around 120-160 words) in {language}.
-        Avoid bullet symbols, equations with slashes, or markdown—write how a teacher actually speaks aloud (for example, write 'sigma equals P upon A' instead of 'sigma = P/A').
-        
+        Based ONLY on the material below, write a short, conversational spoken revision script (around 130-170 words) in {language}.
+        Avoid bullet symbols, equations with slashes, or markdown—write how a teacher actually speaks aloud (for example, write 'V equals I into R' instead of 'V = I*R').
+
         Study Material:
         {trimmed_context}
         """
@@ -206,7 +305,7 @@ with tab3:
           "model_hint": "Key points to include in the 5-mark answer in {language}"
         }}
         Generate exactly 3 MCQs in the "mcqs" list.
-        
+
         Study Material:
         {trimmed_context}
         """
@@ -269,16 +368,19 @@ with tab3:
 # TAB 4: RAG DOUBT SOLVER
 with tab4:
     st.markdown("### Ask Any Doubt From Your Uploaded Material")
-    doubt = st.text_input("Type your question (in English, Hindi, or Hinglish):", placeholder="e.g., Factor of safety kya hota hai aur exam me kaise likhein?")
+    doubt = st.text_input(
+        "Type your question (in English, Hindi, or Hinglish):",
+        placeholder="e.g., Zener breakdown aur Avalanche breakdown me kya difference hai?"
+    )
     if st.button("Get Grounded Answer", type="primary") and doubt:
         rag_prompt = f"""
         Answer the student's question in {language} strictly using the study material below.
-        If the answer is not present in the material, politely say it is outside the uploaded notes.
+        If the answer is not present in the material, politely say it is outside the selected pages.
         Keep technical terms in English.
-        
+
         Study Material:
         {trimmed_context}
-        
+
         Student Question: {doubt}
         """
         with st.spinner("Finding exact answer in your notes..."):
